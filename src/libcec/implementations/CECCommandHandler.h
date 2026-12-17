@@ -144,6 +144,8 @@ namespace CEC
         virtual int HandleVendorRemoteButtonDown(const cec_command &command);
         virtual int HandleVendorRemoteButtonUp(const cec_command &command) { return HandleUserControlRelease(command); }
         virtual int HandleSystemAudioArcStart(const cec_command &command);
+        virtual int HandleSystemAudioArcEnd(const cec_command &command);
+        virtual int HandleRequestShortAudioDescriptors(const cec_command &command);
         virtual void UnhandledCommand(const cec_command &command, const cec_abort_reason reason);
         virtual void RequestEmailFromCustomer(const cec_command &command);
 

@@ -200,23 +200,20 @@ bool CCECCommandHandler::HandleCommand(const cec_command &command) {
     // CEC_OPCODE_REPORT_ARC_STARTED
     iHandled = COMMAND_HANDLED;
     break;
+  case CEC_OPCODE_REQUEST_ARC_END:
+    // TV asks us to terminate ARC (standby, input change, ...),
+    // we have to respond with CEC_OPCODE_END_ARC, otherwise the TV's
+    // ARC state machine is left half-closed and the next start may fail
+    iHandled = HandleSystemAudioArcEnd(command);
+    break;
+  case CEC_OPCODE_REPORT_ARC_ENDED:
+    // After CEC_OPCODE_END_ARC request TV responds with
+    // CEC_OPCODE_REPORT_ARC_ENDED
+    iHandled = COMMAND_HANDLED;
+    break;
   case CEC_OPCODE_REQUEST_SHORT_AUDIO_DESCRIPTORS:
     // TV is requesting Short Audio Descriptors after ARC has started
-    {
-      if (m_processor->CECInitialised() &&
-          m_processor->IsHandledByLibCEC(command.destination)) {
-        cec_command reply;
-        cec_command::Format(reply, command.destination, command.initiator,
-                            CEC_OPCODE_REPORT_SHORT_AUDIO_DESCRIPTORS);
-        LIB_CEC->AddLog(CEC_LOG_DEBUG,
-                        ">> reporting short audio descriptors (ack)");
-        iHandled = Transmit(reply, false, true)
-                       ? COMMAND_HANDLED
-                       : CEC_ABORT_REASON_NOT_IN_CORRECT_MODE_TO_RESPOND;
-      } else {
-        iHandled = CEC_ABORT_REASON_NOT_IN_CORRECT_MODE_TO_RESPOND;
-      }
-    }
+    iHandled = HandleRequestShortAudioDescriptors(command);
     break;
   default:
     break;
@@ -663,11 +660,13 @@ int CCECCommandHandler::HandleSystemAudioModeRequest(
             GetDeviceByPhysicalAddress(iNewAddress);
         if (newActiveDevice)
           newActiveDevice->MarkAsActiveSource();
-        device->TransmitSetSystemAudioMode(command.initiator, true);
       } else {
         device->SetSystemAudioModeStatus(CEC_SYSTEM_AUDIO_STATUS_OFF);
-        device->TransmitSetSystemAudioMode(command.initiator, true);
       }
+      // The reply to <System Audio Mode Request> has to be broadcast, so all
+      // devices (and the TV) learn the new system audio mode. Some TVs
+      // (Philips) ignore a directed <Set System Audio Mode>.
+      device->TransmitSetSystemAudioMode(CECDEVICE_BROADCAST, true);
 
       return COMMAND_HANDLED;
     }
@@ -689,6 +688,8 @@ int CCECCommandHandler::HandleSystemAudioModeStatus(
   if (command.parameters.size == 1) {
     CCECAudioSystem *device =
         CCECBusDevice::AsAudioSystem(GetDevice(command.initiator));
+    if (!device && m_processor->IsHandledByLibCEC(command.destination))
+      device = CCECBusDevice::AsAudioSystem(GetDevice(command.destination));
     if (device) {
       device->SetSystemAudioModeStatus(
           (cec_system_audio_status)command.parameters[0]);
@@ -702,6 +703,10 @@ int CCECCommandHandler::HandleSystemAudioModeStatus(
 int CCECCommandHandler::HandleSystemAudioArcStart(const cec_command &command) {
   // LIB_CEC->AddLog(CEC_LOG_DEBUG, "HandleSystemAudioArcStart: %s",
   // ToString(command).c_str());
+  if (!m_processor->CECInitialised() ||
+      !m_processor->IsHandledByLibCEC(command.destination))
+    return CEC_ABORT_REASON_NOT_IN_CORRECT_MODE_TO_RESPOND;
+
   if (command.parameters.size == 0) {
     LIB_CEC->AddLog(CEC_LOG_DEBUG,
                     "HandleSystemAudioArcStart: params ok, initiator %s",
@@ -724,10 +729,74 @@ int CCECCommandHandler::HandleSystemAudioArcStart(const cec_command &command) {
   return CEC_ABORT_REASON_INVALID_OPERAND;
 }
 
+int CCECCommandHandler::HandleSystemAudioArcEnd(const cec_command &command) {
+  if (!m_processor->CECInitialised() ||
+      !m_processor->IsHandledByLibCEC(command.destination))
+    return CEC_ABORT_REASON_NOT_IN_CORRECT_MODE_TO_RESPOND;
+
+  if (command.parameters.size != 0)
+    return CEC_ABORT_REASON_INVALID_OPERAND;
+
+  if (!CCECBusDevice::AsAudioSystem(GetDevice(command.destination)))
+    return CEC_ABORT_REASON_NOT_IN_CORRECT_MODE_TO_RESPOND;
+
+  LIB_CEC->AddLog(CEC_LOG_DEBUG, "HandleSystemAudioArcEnd: initiator %s",
+                  ToString(command.initiator));
+
+  // <Terminate ARC>, TV answers with <Report ARC Terminated>
+  cec_command reply;
+  cec_command::Format(reply, command.destination, command.initiator,
+                      CEC_OPCODE_END_ARC);
+  return Transmit(reply, false, true)
+             ? COMMAND_HANDLED
+             : CEC_ABORT_REASON_NOT_IN_CORRECT_MODE_TO_RESPOND;
+}
+
+int CCECCommandHandler::HandleRequestShortAudioDescriptors(
+    const cec_command &command) {
+  if (!m_processor->CECInitialised() ||
+      !m_processor->IsHandledByLibCEC(command.destination))
+    return CEC_ABORT_REASON_NOT_IN_CORRECT_MODE_TO_RESPOND;
+
+  // Supported formats, one 3 byte Short Audio Descriptor (CEA-861) each.
+  // LPCM, 2 channels, 32/44.1/48 kHz, 16/20/24 bit.
+  static const uint8_t kLpcmCode = 0x01;
+  // byte 1: (format code << 3) | (channels - 1)
+  static const uint8_t kLpcmSad[3] = {0x09, 0x07, 0x07};
+
+  // Each operand is [Audio Format ID (bits 7-6) | Audio Format Code (5-0)].
+  // No operands: report everything we support.
+  bool bLpcmRequested(command.parameters.size == 0);
+  for (uint8_t i = 0; i < command.parameters.size; i++) {
+    if ((command.parameters[i] >> 6) == 0 &&
+        (command.parameters[i] & 0x3F) == kLpcmCode)
+      bLpcmRequested = true;
+  }
+
+  // None of the requested formats are supported: the spec wants a
+  // <Feature Abort> [Invalid Operand], not an empty report.
+  if (!bLpcmRequested)
+    return CEC_ABORT_REASON_INVALID_OPERAND;
+
+  cec_command reply;
+  cec_command::Format(reply, command.destination, command.initiator,
+                      CEC_OPCODE_REPORT_SHORT_AUDIO_DESCRIPTORS);
+  for (uint8_t i = 0; i < sizeof(kLpcmSad); i++)
+    reply.parameters.PushBack(kLpcmSad[i]);
+
+  LIB_CEC->AddLog(CEC_LOG_DEBUG,
+                  ">> reporting short audio descriptors: LPCM 2ch");
+  return Transmit(reply, false, true)
+             ? COMMAND_HANDLED
+             : CEC_ABORT_REASON_NOT_IN_CORRECT_MODE_TO_RESPOND;
+}
+
 int CCECCommandHandler::HandleSetSystemAudioMode(const cec_command &command) {
   if (command.parameters.size == 1) {
     CCECAudioSystem *device =
         CCECBusDevice::AsAudioSystem(GetDevice(command.initiator));
+    if (!device && m_processor->IsHandledByLibCEC(command.destination))
+      device = CCECBusDevice::AsAudioSystem(GetDevice(command.destination));
     if (device) {
       device->SetSystemAudioModeStatus(
           (cec_system_audio_status)command.parameters[0]);
