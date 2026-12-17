@@ -141,7 +141,11 @@ namespace std {
       if (!!lib)
       {
         lib->InitVideoStandalone();
+#if PY_VERSION_HEX < 0x03070000
+        // Python >= 3.7 initialises the GIL in Py_Initialize(), and
+        // PyEval_InitThreads() is deprecated since 3.9
         PyEval_InitThreads();
+#endif
       }
       return lib;
     }
